@@ -730,4 +730,677 @@ font-variant-numeric:tabular-nums;color:#eaf3ff;margin-top:2px}
 })();
 
 </script>
+<script id="job-module">
+/* ================= طلب التوظيف — MODO AI ================= */
+(function(){
+if(window.__JOBUI) return; window.__JOBUI=1;
+
+var SB="https://zdsdxmrdxhbkqpxhrsce.supabase.co";
+var KEY="sb_publishable_0ERVLbCG54UaPnYaJQzS-Q_QWgllhzi";
+var TABLE="applications", BUCKET="applications";
+
+/* ---------- أدوات صغيرة ---------- */
+function el(tag,cls,txt){var n=document.createElement(tag);if(cls)n.className=cls;if(txt!=null)n.textContent=txt;return n}
+function tok(){try{return JSON.parse(localStorage.getItem("modo-session.v1")||"null")?.token||""}catch(e){return""}}
+function hdr(extra){var h={apikey:KEY,Authorization:"Bearer "+(tok()||KEY)};for(var k in extra)h[k]=extra[k];return h}
+function pad(n){return n<10?"0"+n:""+n}
+function dt(x){try{var d=new Date(x);return pad(d.getDate())+"/"+pad(d.getMonth()+1)+"/"+d.getFullYear()+" "+pad(d.getHours())+":"+pad(d.getMinutes())}catch(e){return""}}
+function mb(n){return n<1048576?(Math.max(1,Math.round(n/1024))+" كيلو"):((n/1048576).toFixed(1)+" ميجا")}
+function dur(s){s=Math.round(s||0);return s<60?(s+" ثانية"):(Math.round(s/60*10)/10+" دقيقة")}
+function rid(){return "job-"+Date.now()+"-"+Math.floor(Math.random()*1e4)}
+
+/* ---------- التخزين المحلي (وضع التجربة على جهاز واحد) ---------- */
+function idb(){return new Promise(function(res,rej){var r=indexedDB.open("modo-jobs",1);
+  r.onupgradeneeded=function(){var d=r.result;if(!d.objectStoreNames.contains("apps"))d.createObjectStore("apps",{keyPath:"id"});if(!d.objectStoreNames.contains("files"))d.createObjectStore("files");};
+  r.onsuccess=function(){res(r.result)};r.onerror=function(){rej(r.error)};})}
+function tx(store,mode,fn){return idb().then(function(db){return new Promise(function(res,rej){var t=db.transaction(store,mode),s=t.objectStore(store),q=fn(s);t.oncomplete=function(){res(q&&q.result)};t.onerror=function(){rej(t.error)};})})}
+var L={
+  put:function(row){return tx("apps","readwrite",function(s){return s.put(row)})},
+  all:function(){return tx("apps","readonly",function(s){return s.getAll()})},
+  del:function(id){return tx("apps","readwrite",function(s){return s.delete(id)})},
+  file:function(k,b){return tx("files","readwrite",function(s){return s.put(b,k)})},
+  getFile:function(k){return tx("files","readonly",function(s){return s.get(k)})},
+  delFile:function(k){return tx("files","readwrite",function(s){return s.delete(k)})}
+};
+
+/* ---------- هل السيرفر مجهّز؟ ---------- */
+var modeP=null;
+function probe(){
+  if(modeP)return modeP;
+  modeP=fetch(SB+"/rest/v1/"+TABLE+"?select=id&limit=1",{headers:{apikey:KEY}}).then(function(r){
+    return r.status===404?"local":"server";
+  }).catch(function(){return "local"});
+  return modeP;
+}
+
+/* ---------- رفع / تنزيل / حذف الملفات ---------- */
+function upload(path,blob,type,onp){
+  return new Promise(function(res,rej){
+    var x=new XMLHttpRequest();
+    x.open("POST",SB+"/storage/v1/object/"+BUCKET+"/"+encodeURI(path));
+    x.setRequestHeader("apikey",KEY);
+    x.setRequestHeader("Authorization","Bearer "+(tok()||KEY));
+    x.setRequestHeader("Content-Type",type||blob.type||"application/octet-stream");
+    if(x.upload&&onp)x.upload.onprogress=function(e){if(e.lengthComputable)onp(Math.round(e.loaded/e.total*100))};
+    x.onload=function(){if(x.status>=200&&x.status<300)res("");else rej(new Error("upload "+x.status+" "+String(x.responseText||"").slice(0,120)))};
+    x.onerror=function(){rej(new Error("network"))};
+    x.send(blob);
+  });
+}
+function fetchFile(path){
+  return fetch(SB+"/storage/v1/object/authenticated/"+BUCKET+"/"+encodeURI(path),{headers:hdr()})
+    .then(function(r){if(!r.ok)throw new Error("file "+r.status);return r.blob()});
+}
+
+/* ---------- سجل الطلبات ---------- */
+function listRemote(){
+  return fetch(SB+"/rest/v1/"+TABLE+"?select=*&order=created_at.desc",{headers:hdr()})
+    .then(function(r){if(!r.ok)throw new Error("list "+r.status);return r.json()});
+}
+function saveRemote(row){
+  return fetch(SB+"/rest/v1/"+TABLE,{method:"POST",headers:hdr({"Content-Type":"application/json",Prefer:"return=minimal"}),body:JSON.stringify(row)})
+    .then(function(r){if(!r.ok)return r.text().then(function(t){throw new Error("save "+r.status+" "+t.slice(0,120))});return ""});
+}
+function decideRemote(id,status){
+  return fetch(SB+"/rest/v1/"+TABLE+"?id=eq."+encodeURIComponent(id),{method:"PATCH",headers:hdr({"Content-Type":"application/json",Prefer:"return=minimal"}),body:JSON.stringify({status:status,decided_at:new Date().toISOString()})})
+    .then(function(r){if(!r.ok)throw new Error("decide "+r.status);return ""});
+}
+function delRemote(row){
+  return fetch(SB+"/rest/v1/"+TABLE+"?id=eq."+encodeURIComponent(row.id),{method:"DELETE",headers:hdr()})
+    .then(function(r){if(!r.ok)throw new Error("del "+r.status);
+      var ps=[row.cv_path,row.photo_path,row.video_path].filter(Boolean);
+      return Promise.all(ps.map(function(p){return fetch(SB+"/storage/v1/object/"+BUCKET+"/"+encodeURI(p),{method:"DELETE",headers:hdr()}).catch(function(){})}));
+    });
+}
+function resultRemote(phone){
+  return fetch(SB+"/rest/v1/rpc/job_result",{method:"POST",headers:hdr({"Content-Type":"application/json"}),body:JSON.stringify({p_phone:phone})})
+    .then(function(r){if(!r.ok)throw new Error("rpc "+r.status);return r.json()});
+}
+
+/* ---------- واجهة: زر على صفحة التسجيل ---------- */
+var CSS=document.createElement("style");
+CSS.textContent=
+".job-entry{margin-top:6px;display:flex;flex-direction:column;gap:8px}"+
+".job-entry .m-link{align-self:center;font-size:13px}"+
+".job-modal{position:fixed;inset:0;background:#000000b8;display:flex;align-items:flex-start;justify-content:center;z-index:60;padding:12px;overflow:auto}"+
+".job-box{background:var(--bg2,#0a1830);border:1px solid var(--line,#2a3a55);border-radius:22px;padding:18px 16px;width:100%;max-width:520px;margin:auto;text-align:start;color:var(--tx,#eaf4ff)}"+
+".job-box h3{margin:0 0 4px;font-size:19px}"+
+".job-box .job-sub{color:var(--mut,#9fb3c8);font-size:13px;margin:0 0 12px;line-height:1.7}"+
+".job-steps{display:flex;gap:6px;margin:10px 0 14px}"+
+".job-steps i{flex:1;height:5px;border-radius:6px;background:var(--line,#2a3a55)}"+
+".job-steps i.on{background:linear-gradient(90deg,var(--aqua,#29afcf),var(--royal,#2068b4))}"+
+".job-names{display:flex;gap:6px;margin:6px 0 0;font-size:11.5px;color:var(--mut,#9fb3c8)}"+
+".job-names b{flex:1;text-align:center;font-weight:600;line-height:1.4}"+
+".job-names b.on{color:var(--aqua,#29afcf);font-weight:800}"+
+".job-final{margin:14px 0 6px;text-align:center;font-weight:800;font-size:17px;color:var(--aqua,#29afcf);line-height:1.8}"+
+".job-lbl{display:block;font-size:13px;margin:10px 0 0;color:var(--mut,#9fb3c8)}"+
+".job-lbl input,.job-lbl textarea{display:block;width:100%;margin-top:5px;padding:11px 12px;border-radius:12px;border:1px solid var(--line,#2a3a55);background:var(--card,#0e2038);color:inherit;font:inherit;box-sizing:border-box}"+
+".job-lbl textarea{min-height:80px;resize:vertical}"+
+".job-file{border:1px dashed var(--line,#2a3a55);border-radius:14px;padding:11px 12px;margin-top:10px}"+
+".job-file b{font-size:13.5px;display:block}"+
+".job-file small{display:block;color:var(--mut,#9fb3c8);font-size:12px;margin:3px 0 7px;line-height:1.6}"+
+".job-file input[type=file]{width:100%;font-size:12.5px;color:inherit}"+
+".job-ok{color:#25d366;font-size:12.5px;margin-top:5px;display:block}"+
+".job-bad{color:#ff8b8b;font-size:12.5px;margin-top:5px;display:block}"+
+".job-err{background:#7a1f1f33;border:1px solid #ff8b8b66;color:#ffb3b3;border-radius:12px;padding:10px 12px;font-size:13px;margin-top:10px;line-height:1.7}"+
+".job-bar{height:7px;border-radius:6px;background:var(--line,#2a3a55);margin-top:10px;overflow:hidden}"+
+".job-bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--aqua,#29afcf),var(--royal,#2068b4));transition:width .2s}"+
+".job-row{display:flex;flex-direction:column;gap:7px;border:1px solid var(--line,#2a3a55);border-radius:14px;padding:11px 12px;background:var(--card,#0e2038);margin-top:8px}"+
+".job-row .job-h{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}"+
+".job-row .job-h b{font-size:15px}"+
+".job-row .job-m{font-size:12.5px;color:var(--mut,#9fb3c8);line-height:1.7}"+
+".job-acts{display:flex;gap:7px;flex-wrap:wrap}"+
+".job-acts .m-btn{min-height:34px;padding:0 12px;font-size:12.5px}"+
+".job-tag{font-size:11.5px;padding:3px 10px;border-radius:99px;background:#1b3a6b;color:#dbeaff;white-space:nowrap}"+
+".job-tag.accepted{background:#13694a}.job-tag.rejected{background:#9a2a2a}.job-tag.new{background:#8a6410}"+
+".job-vtools{display:flex;gap:7px;margin-top:9px;flex-wrap:wrap}"+
+".job-vtools .m-btn{min-height:34px;padding:0 12px;font-size:12.5px}"+
+".job-prog{margin-top:9px}"+
+".job-note2{display:block;color:var(--mut,#9fb3c8);font-size:12px;margin-top:5px;line-height:1.6}"+
+".job-alt{margin-top:13px;border-top:1px solid var(--line,#2a3a55);padding-top:11px}"+
+".job-alt small{display:block;color:var(--mut,#9fb3c8);font-size:12px;margin-bottom:6px;line-height:1.6}"+
+".job-alt input{display:block;width:100%;padding:11px 12px;border-radius:12px;border:1px solid var(--line,#2a3a55);background:var(--card,#0e2038);color:inherit;font:inherit;box-sizing:border-box}"+
+".job-warn{color:#ffc247;font-size:12.5px;margin-top:6px;display:block;line-height:1.6}"+
+".job-close{position:sticky;top:0;float:inline-end;background:none;border:0;color:inherit;font-size:22px;cursor:pointer;line-height:1}";
+document.head.appendChild(CSS);
+
+function modal(build){
+  var m=el("div","job-modal"); m.setAttribute("role","dialog"); m.setAttribute("aria-modal","true");
+  var box=el("div","job-box");
+  var close=el("button","job-close","×"); close.type="button"; close.onclick=function(){m.remove()};
+  box.appendChild(close); m.appendChild(box);
+  m.addEventListener("click",function(e){if(e.target===m)m.remove()});
+  document.body.appendChild(m);
+  build(box,function(){m.remove()});
+  return m;
+}
+function field(box,label,opts){
+  opts=opts||{};
+  var l=el("label","job-lbl"); l.appendChild(document.createTextNode(label));
+  var i;
+  if(opts.area){i=el("textarea")}
+  else{i=el("input");i.type=opts.type||"text";if(opts.dir)i.dir=opts.dir;if(opts.inputmode)i.setAttribute("inputmode",opts.inputmode);}
+  if(opts.ph)i.placeholder=opts.ph;
+  if(opts.val!=null)i.value=opts.val;
+  l.appendChild(i); box.appendChild(l);
+  return i;
+}
+function note(box,cls,txt){var p=el("p",cls,txt);box.appendChild(p);return p}
+
+/* ---------- ضغط الفيديو جوه المتصفح ---------- */
+function pickMime(){
+  var c=["video/mp4;codecs=avc1.42E01E,mp4a.40.2","video/webm;codecs=vp8,opus","video/mp4","video/webm"];
+  for(var i=0;i<c.length;i++){try{if(window.MediaRecorder&&MediaRecorder.isTypeSupported(c[i]))return c[i]}catch(e){}}
+  return "";
+}
+function compressVideo(file,onp,ctl){
+  return new Promise(function(res,rej){
+    if(!window.MediaRecorder)return rej(new Error("المتصفح مش بيدعم ضغط الفيديو"));
+    var mime=pickMime(); if(!mime)return rej(new Error("المتصفح مش بيدعم ضغط الفيديو"));
+    var url=URL.createObjectURL(file);
+    var v=document.createElement("video");
+    v.preload="auto"; v.playsInline=true; v.setAttribute("playsinline",""); v.setAttribute("webkit-playsinline","");
+    v.style.position="fixed"; v.style.left="-9999px"; v.style.top="0"; v.style.width="2px"; v.style.height="2px";
+    document.body.appendChild(v);
+    v.src=url;
+    var started=false, stopped=false, chunks=[], rec=null, actx=null, vdur=0;
+    var cv=document.createElement("canvas"); cv.width=640; cv.height=360;
+    var ctx=cv.getContext("2d");
+    function cleanup(){
+      try{v.pause()}catch(e){}
+      try{v.removeAttribute("src"); v.load()}catch(e){}
+      try{if(v.parentNode)v.parentNode.removeChild(v)}catch(e){}
+      try{URL.revokeObjectURL(url)}catch(e){}
+      if(actx){try{actx.close()}catch(e){} actx=null}
+    }
+    function stop(e){
+      if(stopped)return; stopped=true;
+      if(rec&&rec.state!=="inactive"){try{rec.onstop=null;rec.stop()}catch(x){}}
+      cleanup(); rej(e||new Error("cancel"));
+    }
+    if(ctl)ctl.stop=function(){stop(new Error("cancel"))};
+    function finish(){
+      if(stopped)return;
+      var type=(mime.split(";")[0]||"video/mp4");
+      var blob=new Blob(chunks,{type:type});
+      stopped=true; cleanup();
+      if(!blob.size)return rej(new Error("الضغط طلع فاضي"));
+      var ext=/mp4/i.test(mime)?"mp4":"webm";
+      var nm=String(file.name||"video").replace(/\.[^.]+$/,"")+"-مضغوط."+ext;
+      var out;
+      try{out=new File([blob],nm,{type:type})}catch(e){blob.name=nm;out=blob}
+      res(out);
+    }
+    v.onloadedmetadata=function(){
+      var d0=v.duration||0;
+      if(!d0||!isFinite(d0))return stop(new Error("مش قادر أقرأ مدة الفيديو"));
+      vdur=d0;
+      try{
+        var AC=window.AudioContext||window.webkitAudioContext;
+        actx=new AC();
+        var srcn=actx.createMediaElementSource(v);
+        var gain=actx.createGain(); gain.gain.value=0;
+        var dest=actx.createMediaStreamDestination();
+        srcn.connect(gain); gain.connect(actx.destination); srcn.connect(dest);
+        if(actx.state==="suspended")actx.resume();
+        var cs=cv.captureStream(12);
+        var tracks=cs.getVideoTracks().slice(0);
+        var at=dest.stream.getAudioTracks();
+        if(at&&at.length)tracks.push(at[0]);
+        var stream=new MediaStream(tracks);
+        try{rec=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:350000,audioBitsPerSecond:32000})}
+        catch(e1){rec=new MediaRecorder(stream,{mimeType:mime})}
+        rec.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data)};
+        rec.onstop=finish;
+        var vw=v.videoWidth||16, vh=v.videoHeight||9;
+        var sc=Math.min(640/vw,360/vh);
+        var dw=Math.max(2,Math.round(vw*sc)), dh=Math.max(2,Math.round(vh*sc));
+        var dx=Math.round((640-dw)/2), dy=Math.round((360-dh)/2);
+        function draw(){
+          if(stopped||!rec)return;
+          ctx.fillStyle="#000"; ctx.fillRect(0,0,640,360);
+          try{ctx.drawImage(v,dx,dy,dw,dh)}catch(e){}
+          onp(Math.min(99,Math.round((v.currentTime||0)/d0*100)),d0,v.currentTime||0);
+          if(!v.ended)requestAnimationFrame(draw);
+        }
+        try{v.pause()}catch(e){}
+        v.currentTime=0;
+        rec.start(1000); started=true;
+        var pr=v.play();
+        if(pr&&pr.catch)pr.catch(function(){stop(new Error("المتصفح منع تشغيل الفيديو"))});
+        requestAnimationFrame(draw);
+      }catch(e){stop(new Error("مش قادر أبدأ الضغط"))}
+    };
+    v.onended=function(){if(rec&&rec.state!=="inactive")try{rec.stop()}catch(e){}};
+    v.onerror=function(){stop(new Error("مش قادر أفتح الفيديو ده"))};
+    setTimeout(function(){if(!started)stop(new Error("الفيديو مش بيحمّل"))},25000);
+    try{var p0=v.play(); if(p0&&p0.catch)p0.catch(function(){})}catch(e){}
+  });
+}
+function normLink(s){
+  s=String(s||"").trim();
+  if(!s)return "";
+  if(!/^https?:\/\//i.test(s))s="https://"+s;
+  return s;
+}
+function linkOk(s){
+  var t=normLink(s);
+  if(!t)return false;
+  try{var u=new URL(t);return /^https?:$/.test(u.protocol)&&/\./.test(u.hostname)}catch(e){return false}
+}
+
+/* ---------- نموذج التقديم ---------- */
+var LIMIT={cv:10*1048576,photo:5*1048576,video:50*1048576,secs:600};
+
+function openApply(){
+  modal(function(box,close){
+    box.appendChild(el("h3",null,"طلب التوظيف"));
+    box.appendChild(el("p","job-sub","املأ بياناتك وارفع الملفات. الطلب يوصل لإدارة المعهد، والرد بيظهر من «الاستعلام عن النتيجة» بنفس رقم الموبايل."));
+    var steps=el("div","job-steps"); var bars=[0,1,2].map(function(){var i=el("i");steps.appendChild(i);return i});
+    box.appendChild(steps);
+    var namesBox=el("div","job-names");
+    var names=["\u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a","\u0627\u0644\u0645\u0631\u0641\u0642\u0627\u062a","\u0627\u0644\u0625\u0631\u0633\u0627\u0644"].map(function(t){var b=el("b",null,t);namesBox.appendChild(b);return b});
+    box.appendChild(namesBox);
+
+    var step=1, body=el("div"), err=el("div","job-err"); err.style.display="none";
+    box.appendChild(body); box.appendChild(err);
+    var nav=el("div","m-cta"); nav.style.marginTop="14px";
+    var back=el("button","m-btn ghost","رجوع"); back.type="button";
+    var next=el("button","m-btn primary","التالي"); next.type="button";
+    nav.appendChild(back); nav.appendChild(next); box.appendChild(nav);
+
+    var d={}, E={}; // d = القيم، E = عناصر الحقول
+    function showErr(t){err.textContent=t;err.style.display=t?"block":"none"}
+    function paint(){
+      bars.forEach(function(b,i){b.className=i<step?"on":""});
+      names.forEach(function(b,i){b.className=i===step-1?"on":(i<step-1?"on":"")});
+      body.innerHTML="";
+      if(step===1){
+        body.appendChild(el("b",null,"البيانات الأساسية"));
+        E.name=field(body,"الاسم بالكامل",{val:d.name});
+        E.age=field(body,"السن",{type:"number",inputmode:"numeric",val:d.age});
+        E.phone=field(body,"رقم الموبايل (اللي عليه واتساب)",{dir:"ltr",inputmode:"tel",ph:"01xxxxxxxxx",val:d.phone});
+        E.email=field(body,"الإيميل",{type:"email",dir:"ltr",ph:"name@example.com",val:d.email});
+        E.address=field(body,"العنوان",{val:d.address});
+        E.qualification=field(body,"المؤهل",{ph:"مثال: بكالوريوس تمريض ٢٠٢١",val:d.qualification});
+        E.current_job=field(body,"الوظيفة الحالية",{ph:"أو اكتب «لا أعمل»",val:d.current_job});
+        E.experience=field(body,"الخبرات",{area:true,val:d.experience});
+        back.style.display="none"; next.textContent="التالي: المرفقات";
+      }else if(step===2){
+        body.appendChild(el("b",null,"المرفقات"));
+        body.appendChild(el("p","job-sub","الملفات تترفع مرة واحدة مع الطلب."));
+        d._cv=d._cv||null; d._photo=d._photo||null; d._video=d._video||null;
+        d._raw=d._raw||null; d._video_link=d._video_link||"";
+        fileBox(body,"السيرة الذاتية (PDF)","لازم PDF · أقصى 10 ميجا",".pdf,application/pdf",function(f,ok,bad){
+          if(f.size>LIMIT.cv){bad("الملف أكبر من 10 ميجا");return}
+          if(!/pdf$/i.test(f.name)&&f.type!=="application/pdf"){bad("الملف لازم يكون PDF");return}
+          d._cv=f; ok("تم الاختيار: "+f.name+" · "+mb(f.size));
+        },d._cv);
+        fileBox(body,"صورة شخصية","JPG أو PNG · أقصى 5 ميجا","image/*",function(f,ok,bad){
+          if(f.size>LIMIT.photo){bad("الصورة أكبر من 5 ميجا");return}
+          if(!/^image\//.test(f.type)){bad("الملف لازم يكون صورة");return}
+          d._photo=f; ok("تم الاختيار: "+f.name+" · "+mb(f.size));
+        },d._photo);
+        videoBox(body);
+        back.style.display=""; next.textContent="التالي: مراجعة";
+      }else{
+        body.appendChild(el("b",null,"مراجعة الطلب"));
+        var rows=[["الاسم",d.name],["السن",d.age],["الموبايل",d.phone],["الإيميل",d.email],["العنوان",d.address],["المؤهل",d.qualification],["الوظيفة الحالية",d.current_job],["الخبرات",d.experience],
+          ["السيرة الذاتية",d._cv?d._cv.name:"—"],["الصورة",d._photo?d._photo.name:"—"],
+          ["الفيديو",d._video?(d._video.name+" · "+mb(d._video.size)):(d._video_link?("لينك: "+d._video_link):"—")]];
+        rows.forEach(function(r){var p=el("p","job-m");p.innerHTML="";var b=el("b",null,r[0]+": ");p.appendChild(b);p.appendChild(document.createTextNode(r[1]||"—"));body.appendChild(p)});
+        back.style.display=""; next.textContent="إرسال الطلب";
+        var st=el("div"); st.style.marginTop="10px"; body.appendChild(st);
+        d._status=st;
+      }
+    }
+    function videoBox(parent){
+      var w=el("div","job-file");
+      w.appendChild(el("b",null,"فيديو شرح درس (10 دقايق كحد أقصى)"));
+      w.appendChild(el("small",null,"أقصى 50 ميجا · أقصى 10 دقايق · أو حط لينك الفيديو بدل الرفع"));
+      var inp=el("input"); inp.type="file"; inp.accept=".mp4,.mov,.m4v,.webm,video/*";
+      var tools=el("div","job-vtools");
+      var cmp=el("button","m-btn ghost mini","اضغط الفيديو"); cmp.type="button";
+      var cnl=el("button","m-btn ghost mini","إلغاء"); cnl.type="button"; cnl.style.display="none";
+      tools.appendChild(cmp); tools.appendChild(cnl);
+      var prog=el("div","job-prog"); prog.style.display="none";
+      var bar=el("div","job-bar"); var fill=el("i"); bar.appendChild(fill);
+      var pmsg=el("small","job-note2","");
+      prog.appendChild(bar); prog.appendChild(pmsg);
+      var ok=el("span","job-ok"), bad=el("span","job-bad"), warn=el("span","job-warn");
+      var alt=el("div","job-alt");
+      alt.appendChild(el("small",null,"أو: لينك الفيديو (يوتيوب غير مدرج أو جوجل درايف) — أسرع ومش بياخد مساحة"));
+      var link=el("input"); link.type="url"; link.dir="ltr"; link.placeholder="https://";
+      alt.appendChild(link);
+      var lk=el("span","job-ok");
+      w.appendChild(inp); w.appendChild(tools); w.appendChild(prog); w.appendChild(ok); w.appendChild(bad); w.appendChild(warn);
+      w.appendChild(alt); w.appendChild(lk);
+      parent.appendChild(w);
+      var ctl=null;
+      function clearMsgs(){ok.textContent="";bad.textContent="";warn.textContent="";lk.textContent=""}
+      function showChosen(){
+        if(!d._video)return;
+        ok.textContent="تم الاختيار: "+d._video.name+" · "+mb(d._video.size)+(d._video_secs?" · "+dur(d._video_secs):"");
+        if(/webm/i.test(d._video.type||"")||/\.webm$/i.test(d._video.name||""))
+          warn.textContent="الصيغة webm. لو اللجنة بتفتح من آيفون ممكن مايشتغلش — الأفضل تحط لينك الفيديو.";
+      }
+      inp.onchange=function(){
+        clearMsgs(); var f=inp.files&&inp.files[0]; if(!f)return;
+        if(!/^video\//.test(f.type||"")&&!/\.(mp4|mov|m4v|webm)$/i.test(f.name||"")){bad.textContent="الملف لازم يكون فيديو";return}
+        d._raw=f; d._video=null; d._video_secs=null; d._video_link=""; link.value="";
+        if(f.size>LIMIT.video){
+          bad.textContent="الفيديو "+mb(f.size)+" أكبر من 50 ميجا. اضغطه من زرار «اضغط الفيديو» فوق، أو حط لينك بداله.";
+          return;
+        }
+        ok.textContent="بنتأكد من مدة الفيديو...";
+        var v=document.createElement("video"); v.preload="metadata"; v.src=URL.createObjectURL(f);
+        v.onloadedmetadata=function(){
+          var s=Math.round(v.duration||0); URL.revokeObjectURL(v.src);
+          if(s>LIMIT.secs){bad.textContent="مدة الفيديو "+dur(s)+"، والحد 10 دقايق";return}
+          d._video=f; d._video_secs=s; clearMsgs(); showChosen();
+          if(f.size>5*1048576)warn.textContent="لو عايز حجم أصغر، اضغط «اضغط الفيديو» قبل ما تكمّل.";
+        };
+        v.onerror=function(){bad.textContent="مش قادر أقرأ مدة الفيديو. جرّب ملف MP4 أو حط لينك بداله.";};
+      };
+      cmp.onclick=function(){
+        var f=d._raw||d._video;
+        if(!f){bad.textContent="اختار ملف الفيديو الأول";return}
+        clearMsgs(); cmp.disabled=true; cnl.style.display=""; prog.style.display="";
+        fill.style.width="0%"; pmsg.textContent="بنجهّز الضغط...";
+        ctl={};
+        var vdur=0;
+        compressVideo(f,function(p,d0,cur){
+          if(d0)vdur=d0;
+          fill.style.width=p+"%";
+          var rem=Math.max(0,Math.round(d0-cur));
+          pmsg.textContent="جارٍ الضغط "+p+"% · فاضل حوالي "+Math.ceil(rem/60)+" دقيقة · سيب الشاشة مفتوحة ومتخرجش من الصفحة";
+        },ctl).then(function(out){
+          cmp.disabled=false; cnl.style.display="none"; prog.style.display="none"; ctl=null;
+          var s=Math.round(vdur||d._video_secs||0);
+          if(s>LIMIT.secs){bad.textContent="مدة الفيديو "+dur(s)+"، والحد 10 دقايق";return}
+          d._video=out; d._video_secs=s; d._raw=null; d._video_link=""; link.value="";
+          clearMsgs(); showChosen();
+          ok.textContent="تم الضغط: "+mb(out.size)+" · "+dur(s);
+        }).catch(function(e){
+          cmp.disabled=false; cnl.style.display="none"; prog.style.display="none"; ctl=null;
+          var m=String(e&&e.message||e);
+          if(m==="cancel"){bad.textContent="تم إلغاء الضغط";showChosen();return}
+          bad.textContent="الضغط مشي: "+m+". جرّب تاني أو حط لينك الفيديو.";
+        });
+      };
+      cnl.onclick=function(){if(ctl&&ctl.stop)ctl.stop()};
+      link.oninput=function(){
+        var t=link.value.trim();
+        lk.textContent="";
+        if(!t){d._video_link="";return}
+        if(!linkOk(t))return;
+        d._video_link=t; d._video=null; d._raw=null; d._video_secs=null;
+        inp.value=""; clearMsgs();
+        lk.textContent="تم: اللينك هيتحفظ مع الطلب";
+      };
+      if(d._video){showChosen()}
+      else if(d._raw){bad.textContent="الفيديو "+mb(d._raw.size)+" أكبر من 50 ميجا. اضغطه من زرار «اضغط الفيديو» فوق، أو حط لينك بداله."}
+      if(d._video_link){link.value=d._video_link; lk.textContent="تم: اللينك هيتحفظ مع الطلب"}
+    }
+    function fileBox(parent,title,hint,accept,onPick,cur){
+      var w=el("div","job-file");
+      w.appendChild(el("b",null,title));
+      w.appendChild(el("small",null,hint));
+      var inp=el("input"); inp.type="file"; inp.accept=accept;
+      var ok=el("span","job-ok"), bad=el("span","job-bad");
+      if(cur){ok.textContent="تم الاختيار: "+cur.name}
+      inp.onchange=function(){ok.textContent="";bad.textContent="";var f=inp.files&&inp.files[0];if(!f)return;onPick(f,function(t){ok.textContent=t;bad.textContent=""},function(t){bad.textContent=t;ok.textContent=""})};
+      w.appendChild(inp); w.appendChild(ok); w.appendChild(bad);
+      parent.appendChild(w); return w;
+    }
+    function valid1(){
+      if(!d.name||d.name.trim().length<3)return "اكتب الاسم بالكامل";
+      var a=+d.age; if(!a||a<17||a>70)return "اكتب سن صحيح (17 إلى 70)";
+      var p=(d.phone||"").replace(/\s/g,""); if(!/^01[0-9]{9}$/.test(p))return "رقم الموبايل لازم 11 رقم ويبدأ بـ 01";
+      if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(d.email||""))return "اكتب إيميل صحيح";
+      if(!d.address||d.address.trim().length<4)return "اكتب العنوان";
+      if(!d.qualification||d.qualification.trim().length<2)return "اكتب المؤهل";
+      if(!d.current_job||d.current_job.trim().length<2)return "اكتب الوظيفة الحالية أو «لا أعمل»";
+      if(!d.experience||d.experience.trim().length<5)return "اكتب الخبرات (لو مفيش اكتب «حديث التخرج»)";
+      return "";
+    }
+    function snap1(){
+      d.name=(E.name&&E.name.value||"").trim();
+      d.age=(E.age&&E.age.value||"").trim();
+      d.phone=(E.phone&&E.phone.value||"").trim();
+      d.email=(E.email&&E.email.value||"").trim();
+      d.address=(E.address&&E.address.value||"").trim();
+      d.qualification=(E.qualification&&E.qualification.value||"").trim();
+      d.current_job=(E.current_job&&E.current_job.value||"").trim();
+      d.experience=(E.experience&&E.experience.value||"").trim();
+    }
+    next.onclick=function(){
+      showErr("");
+      if(step===1){snap1();var e=valid1();if(e){showErr(e);return}step=2;paint();return}
+      if(step===2){
+        if(!d._cv){showErr("ارفع السيرة الذاتية PDF");return}
+        if(!d._photo){showErr("ارفع صورة شخصية");return}
+        if(!d._video&&!d._video_link){showErr("ارفع فيديو شرح الدرس أو حط لينك الفيديو");return}
+        if(d._video_link&&!linkOk(d._video_link)){showErr("اللينك مش صحيح. لازم يبدأ بـ https://");return}
+        step=3;paint();return}
+      submit(close);
+    };
+    back.onclick=function(){if(step>1){step--;paint()}};
+
+    function submit(done){
+      next.disabled=true; next.textContent="جارٍ الإرسال...";
+      var row={id:rid(),created_at:new Date().toISOString(),name:d.name.trim(),age:+d.age,phone:d.phone.replace(/\s/g,""),
+        email:d.email.trim(),address:d.address.trim(),qualification:d.qualification.trim(),
+        current_job:d.current_job.trim(),experience:d.experience.trim(),
+        video_secs:d._video_secs||null,video_link:(d._video_link?normLink(d._video_link):null),status:"new"};
+      var bar=el("div","job-bar"); var fill=el("i"); bar.appendChild(fill);
+      var msg=el("p","job-sub"); d._status.innerHTML=""; d._status.appendChild(bar); d._status.appendChild(msg);
+      function prog(t,p){msg.textContent=t+(p!=null?" · "+p+"%":"")}
+      probe().then(function(mode){
+        if(mode!=="server"){return saveLocal()}
+        var ts=Date.now(), base=row.phone+"/"+ts;
+        row.cv_path=base+"-cv.pdf"; row.photo_path=base+"-photo"+(/\.png$/i.test(d._photo.name)?"":"")+".jpg";
+        if(d._video){var vext=(/webm/i.test(d._video.type||"")||/\.webm$/i.test(d._video.name||""))?"webm":"mp4"; row.video_path=base+"-video."+vext;}
+        prog("رفع السيرة الذاتية",0);
+        return upload(row.cv_path,d._cv,"application/pdf",function(p){prog("رفع السيرة الذاتية",p)})
+          .then(function(){prog("رفع الصورة",0);return upload(row.photo_path,d._photo,d._photo.type||"image/jpeg",function(p){prog("رفع الصورة",p)})})
+          .then(function(){
+            if(!d._video){prog("حفظ الطلب",null);return null}
+            prog("رفع الفيديو (ممكن ياخد وقت)",0);
+            return upload(row.video_path,d._video,d._video.type||"video/mp4",function(p){prog("رفع الفيديو (ممكن ياخد وقت)",p)});
+          })
+          .then(function(){prog("حفظ الطلب",null);return saveRemote(row)})
+          .then(function(){done_ok(false)});
+      }).catch(function(e){ return saveLocal(String(e&&e.message||e)) })
+        .catch(function(e){ next.disabled=false; next.textContent="\u0625\u0631\u0633\u0627\u0644 \u0627\u0644\u0637\u0644\u0628";
+          prog("\u062a\u0639\u0630\u0631 \u0627\u0644\u0625\u0631\u0633\u0627\u0644: "+String(e&&e.message||e),null); });
+
+      function saveLocal(why){
+        prog("حفظ الطلب على الجهاز",null);
+        row._local=true;
+        return L.put(row)
+          .then(function(){return L.file(row.id+"-cv",d._cv)})
+          .then(function(){return L.file(row.id+"-photo",d._photo)})
+          .then(function(){return d._video?L.file(row.id+"-video",d._video):null})
+          .then(function(){done_ok(true,why)});
+      }
+      function done_ok(local,why){
+        next.disabled=false;
+        d._status.innerHTML="";
+        bars.forEach(function(b){b.className="on"});
+        names.forEach(function(b){b.className="on"});
+        d._status.appendChild(el("p","job-final","\u0627\u0646\u062a\u0638\u0631 \u0631\u0623\u0649 \u0627\u0644\u0644\u062c\u0646\u0629 \u0627\u0644\u0639\u0644\u0645\u064a\u0629"));
+        var ok=el("div","job-err"); ok.style.background="#0f3d2a66"; ok.style.borderColor="#25d36666"; ok.style.color="#b8f5cf";
+        ok.textContent="تم إرسال طلبك. تقدر تستعلم عن النتيجة بنفس رقم الموبايل من «الاستعلام عن النتيجة».";
+        if(local){ok.textContent="تم حفظ الطلب على هذا الجهاز في وضع التجربة (السيرفر لسه مش مجهّز لاستقبال الطلبات). "+ (why?"":"");
+          var n=el("p","job-sub","لتشغيل الاستقبال الحقيقي لازم جدول applications وخزنة applications على Supabase — الخطوات في ملف jobs-setup.sql.");ok.appendChild(n)}
+        d._status.appendChild(ok);
+        next.style.display="none"; next.textContent=""; back.textContent="إغلاق"; back.onclick=function(){done()};
+      }
+    }
+    paint();
+  });
+}
+
+/* ---------- الاستعلام عن النتيجة ---------- */
+function openResult(){
+  modal(function(box){
+    box.appendChild(el("h3",null,"الاستعلام عن نتيجة طلب التوظيف"));
+    box.appendChild(el("p","job-sub","اكتب نفس رقم الموبايل اللي قدّمت بيه."));
+    var ph=field(box,"رقم الموبايل",{dir:"ltr",inputmode:"tel",ph:"01xxxxxxxxx"});
+    var go=el("button","m-btn primary block","استعلام"); go.type="button"; box.appendChild(go);
+    var out=el("div"); box.appendChild(out);
+    go.onclick=function(){
+      var p=(ph.value||"").replace(/\s/g,"");
+      if(!/^01[0-9]{9}$/.test(p)){out.innerHTML="";out.appendChild(el("div","job-err","اكتب رقم موبايل صحيح"));return}
+      out.innerHTML=""; go.disabled=true; go.textContent="...";
+      probe().then(function(mode){
+        if(mode!=="server")return L.all();
+        return resultRemote(p);
+      }).then(function(res){
+        go.disabled=false; go.textContent="استعلام"; out.innerHTML="";
+        var st=null,row=null;
+        if(Array.isArray(res)){ // محلي
+          var mine=res.filter(function(r){return r.phone===p}).sort(function(a,b){return (b.created_at||"").localeCompare(a.created_at||"")});
+          row=mine[0]; st=row?row.status:null;
+        }else if(res){ st=res.status||null; row=res }
+        if(!st){out.appendChild(el("div","job-err","مفيش طلب مسجّل بالرقم ده."));return}
+        var t=el("div","job-err");
+        if(st==="accepted"){t.style.background="#0f3d2a66";t.style.borderColor="#25d36666";t.style.color="#b8f5cf";
+          t.textContent="تم قبول طلب توظيفك برجاء التواصل على رقم 01019918246";}
+        else if(st==="rejected"){t.textContent="بعد رفع طلبك للجنة التعليمية بالمنصة سيتم الاستعانه مستقبلا وتم رفض الطلب المقدم مؤقتا حاليا شكرا لاختيارك المنصة كواجهة للعمل عليها";}
+        else{t.style.background="#3d2f0f66";t.style.borderColor="#ffc24766";t.style.color="#ffe1a3";
+          t.textContent="طلبك تحت المراجعة، والرد هيظهر هنا لما يتم.";}
+        out.appendChild(t);
+      }).catch(function(){go.disabled=false;go.textContent="استعلام";out.innerHTML="";out.appendChild(el("div","job-err","تعذر الاستعلام. جرّب تاني."))});
+    };
+  });
+}
+
+/* ---------- لوحة الإدارة: تبويب التوظيف ---------- */
+function adminSection(){
+  var sec=el("section","ad-sheets m-card"); sec.style.margin="14px 0"; sec.id="job-admin";
+  var head=el("div"); head.style.display="flex";head.style.justifyContent="space-between";head.style.alignItems="center";head.style.gap="8px";
+  head.appendChild(el("h3",null,"التوظيف"));
+  var ref=el("button","m-btn ghost mini","تحديث"); ref.type="button"; head.appendChild(ref);
+  sec.appendChild(head);
+  var noteEl=el("p","m-note",""); sec.appendChild(noteEl);
+  var list=el("div"); sec.appendChild(list);
+
+  function chip(st){var s=el("span","job-tag "+st,st==="accepted"?"مقبول":st==="rejected"?"مرفوض":"جديد");return s}
+
+  function render(rows,local,err){
+    list.innerHTML="";
+    noteEl.textContent = local
+      ? "وضع تجربة: الطلبات محفوظة على هذا الجهاز فقط، لأن جدول applications لسه مش موجود على السيرفر."
+      : (err? ("تعذر تحميل الطلبات: "+err) : ("إجمالي الطلبات: "+rows.length));
+    if(!rows.length){list.appendChild(el("p","m-note","مفيش طلبات توظيف لحد الآن."));return}
+    rows.sort(function(a,b){return String(b.created_at||"").localeCompare(String(a.created_at||""))});
+    rows.forEach(function(r){
+      var row=el("div","job-row");
+      var h=el("div","job-h");
+      var left=el("div"); left.appendChild(el("b",null,r.name||"—")); left.appendChild(document.createTextNode(" "));
+      var ph=el("span","ad-ph",r.phone||""); ph.dir="ltr"; left.appendChild(ph);
+      h.appendChild(left); h.appendChild(chip(r.status||"new"));
+      row.appendChild(h);
+      var m=el("div","job-m");
+      m.textContent=[ "السن: "+(r.age||"—"), "المؤهل: "+(r.qualification||"—"), "الوظيفة: "+(r.current_job||"—"),
+        "الإيميل: "+(r.email||"—"), "العنوان: "+(r.address||"—"), "الخبرات: "+(r.experience||"—"),
+        "التقديم: "+dt(r.created_at), (r.video_link?"الفيديو: لينك":"") ].filter(Boolean).join(" · ");
+      row.appendChild(m);
+      var acts=el("div","job-acts");
+      function btn(label,cls,fn){var b=el("button","m-btn "+(cls||"ghost")+" mini",label);b.type="button";b.onclick=fn;acts.appendChild(b);return b}
+      btn("السيرة الذاتية","ghost",function(){openFile(r,"cv")});
+      btn("الصورة","ghost",function(){openFile(r,"photo")});
+      if(r._local||r.video_path)btn("الفيديو","ghost",function(){openFile(r,"video")});
+      if(r.video_link)btn("فيديو (لينك)","ghost",function(){openLink(r.video_link)});
+      if((r.status||"new")!=="accepted")btn("قبول","primary",function(){setStatus(r,"accepted")});
+      if((r.status||"new")!=="rejected")btn("رفض","ghost",function(){setStatus(r,"rejected")});
+      btn("حذف","ghost",function(){remove(r)});
+      row.appendChild(acts);
+      list.appendChild(row);
+    });
+  }
+
+  function load(){
+    noteEl.textContent="جارٍ التحميل..."; list.innerHTML="";
+    probe().then(function(mode){
+      if(mode!=="server")return L.all().then(function(rows){render(rows||[],true)});
+      return listRemote().then(function(rows){render(rows||[],false)});
+    }).catch(function(e){
+      return L.all().then(function(rows){render(rows||[],true,String(e&&e.message||e))});
+    });
+  }
+  function openLink(u){
+    var t=normLink(u);
+    modal(function(box){
+      box.appendChild(el("h3",null,"فيديو الشرح (لينك)"));
+      var p=el("p","job-m"); p.dir="ltr"; p.style.wordBreak="break-all"; p.textContent=t; box.appendChild(p);
+      if(linkOk(t)){var a=el("a","m-btn primary block","فتح اللينك");a.href=t;a.target="_blank";a.rel="noopener noreferrer";box.appendChild(a)}
+      else box.appendChild(el("div","job-err","اللينك مش صحيح."));
+    });
+  }
+  function openFile(r,kind){
+    var path=kind==="cv"?r.cv_path:kind==="photo"?r.photo_path:r.video_path;
+    var vnm=/\.webm$/i.test(String(r.video_path||""))?"video.webm":"video.mp4";
+    var nm=(r.name||"file").replace(/[^\w\u0600-\u06FF]+/g,"_")+"-"+(kind==="cv"?"cv.pdf":kind==="photo"?"photo.jpg":vnm);
+    if(r._local){
+      return L.getFile(r.id+"-"+kind).then(function(b){
+        if(!b){alert("الملف مش محفوظ على الجهاز.");return}
+        showBlob(b,kind,nm);
+      });
+    }
+    fetchFile(path).then(function(b){showBlob(b,kind,nm)}).catch(function(e){alert("تعذر فتح الملف: "+e.message)});
+  }
+  function showBlob(blob,kind,nm){
+    var url=URL.createObjectURL(blob);
+    var w=modal(function(box,done){
+      box.appendChild(el("h3",null,kind==="cv"?"السيرة الذاتية":kind==="photo"?"الصورة الشخصية":"فيديو الشرح"));
+      if(kind==="photo"){var im=el("img");im.src=url;im.style.width="100%";im.style.borderRadius="14px";box.appendChild(im)}
+      else if(kind==="video"){var v=el("video");v.src=url;v.controls=true;v.style.width="100%";v.style.borderRadius="14px";box.appendChild(v)}
+      else{var o=el("object");o.data=url;o.type="application/pdf";o.style.width="100%";o.style.height="70vh";box.appendChild(o);
+        var a=el("a","m-btn ghost","فتح في تاب جديد");a.href=url;a.target="_blank";a.rel="noopener";box.appendChild(a)}
+      var dl=el("a","m-btn primary block","تحميل الملف"); dl.href=url; dl.download=nm; box.appendChild(dl);
+    });
+  }
+  function setStatus(r,st){
+    if(r._local){return L.put(Object.assign({},r,{status:st})).then(load)}
+    decideRemote(r.id,st).then(load).catch(function(e){noteEl.textContent="تعذر التحديث: "+e.message});
+  }
+  function remove(r){
+    if(!confirm("حذف طلب "+(r.name||"")+" وكل ملفاته؟"))return;
+    if(r._local){return L.del(r.id).then(function(){return L.delFile(r.id+"-cv")}).then(function(){return L.delFile(r.id+"-photo")}).then(function(){return L.delFile(r.id+"-video")}).then(load)}
+    delRemote(r).then(load).catch(function(e){noteEl.textContent="تعذر الحذف: "+e.message});
+  }
+  ref.onclick=load; load();
+  return sec;
+}
+
+/* ---------- تركيب الواجهة ---------- */
+function mountAuth(){
+  var card=document.querySelector(".m-auth .au-card");
+  if(!card||card.querySelector(".job-entry"))return;
+  var w=el("div","job-entry");
+  var b=el("button","m-btn ghost block","طلب التوظيف"); b.type="button"; b.onclick=openApply;
+  var r=el("button","m-link","الاستعلام عن نتيجة طلب التوظيف"); r.type="button"; r.onclick=openResult;
+  w.appendChild(b); w.appendChild(r); card.appendChild(w);
+}
+function mountAdmin(){
+  var wrap=document.querySelector(".ad-wrap");
+  if(!wrap)return;
+  var isDash=wrap.querySelector(".ad-stats")||/لوحة إدارة المنصة/.test(wrap.textContent||"");
+  if(!isDash||wrap.querySelector("#job-admin"))return;
+  wrap.appendChild(adminSection());
+}
+var t0=0;
+function tick(){
+  var now=Date.now(); if(now-t0<300)return; t0=now;
+  try{mountAuth();mountAdmin()}catch(e){}
+}
+new MutationObserver(tick).observe(document.documentElement,{childList:true,subtree:true});
+document.addEventListener("DOMContentLoaded",tick);
+setTimeout(tick,600); setTimeout(tick,2000);
+})();
+
+</script>
 </body></html>
