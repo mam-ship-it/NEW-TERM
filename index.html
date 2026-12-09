@@ -767,10 +767,20 @@ var L={
 var modeP=null;
 function probe(){
   if(modeP)return modeP;
-  modeP=fetch(SB+"/rest/v1/"+TABLE+"?select=id&limit=1",{headers:{apikey:KEY}}).then(function(r){
+  modeP=fetch(SB+"/rest/v1/"+TABLE+"?select=id&limit=1",{headers:{apikey:KEY},cache:"no-store"}).then(function(r){
     return r.status===404?"local":"server";
-  }).catch(function(){return "local"});
+  }).catch(function(){return "server"});
   return modeP;
+}
+function tokInfo(){
+  try{
+    var s=JSON.parse(localStorage.getItem("modo-session.v1")||"null");
+    if(!s||!s.token)return {has:false};
+    var parts=String(s.token).split(".");
+    if(parts.length<2)return {has:true};
+    var p=JSON.parse(atob(parts[1].replace(/-/g,"+").replace(/_/g,"/")));
+    return {has:true,exp:p.exp||0,role:p.role||"",uid:p.sub||""};
+  }catch(e){return {has:false,err:String(e)}}
 }
 
 /* ---------- رفع / تنزيل / حذف الملفات ---------- */
@@ -1197,7 +1207,7 @@ function openApply(){
       var msg=el("p","job-sub"); d._status.innerHTML=""; d._status.appendChild(bar); d._status.appendChild(msg);
       function prog(t,p){msg.textContent=t+(p!=null?" · "+p+"%":"")}
       probe().then(function(mode){
-        if(mode!=="server"){return saveLocal()}
+        if(mode!=="server")throw new Error("السيرفر مش متاح");
         var ts=Date.now(), base=row.phone+"/"+ts;
         row.cv_path=base+"-cv.pdf"; row.photo_path=base+"-photo"+(/\.png$/i.test(d._photo.name)?"":"")+".jpg";
         if(d._video){var vext=(/webm/i.test(d._video.type||"")||/\.webm$/i.test(d._video.name||""))?"webm":"mp4"; row.video_path=base+"-video."+vext;}
@@ -1210,21 +1220,30 @@ function openApply(){
             return upload(row.video_path,d._video,d._video.type||"video/mp4",function(p){prog("رفع الفيديو (ممكن ياخد وقت)",p)});
           })
           .then(function(){prog("حفظ الطلب",null);return saveRemote(row)})
-          .then(function(){done_ok(false)});
-      }).catch(function(e){ return saveLocal(String(e&&e.message||e)) })
-        .catch(function(e){ next.disabled=false; next.textContent="\u0625\u0631\u0633\u0627\u0644 \u0627\u0644\u0637\u0644\u0628";
-          prog("\u062a\u0639\u0630\u0631 \u0627\u0644\u0625\u0631\u0633\u0627\u0644: "+String(e&&e.message||e),null); });
+          .then(function(){done_ok()});
+      }).catch(function(e){ failed(e) });
 
-      function saveLocal(why){
-        prog("حفظ الطلب على الجهاز",null);
-        row._local=true;
-        return L.put(row)
-          .then(function(){return L.file(row.id+"-cv",d._cv)})
-          .then(function(){return L.file(row.id+"-photo",d._photo)})
-          .then(function(){return d._video?L.file(row.id+"-video",d._video):null})
-          .then(function(){done_ok(true,why)});
+      function failed(e){
+        next.disabled=false; next.textContent="إرسال الطلب";
+        var bar=d._status.querySelector(".job-bar"); if(bar&&bar.parentNode)bar.parentNode.removeChild(bar);
+        msg.textContent="";
+        var box=el("div","job-err");
+        box.textContent="الطلب لم يتم إرساله. "+whyText(e);
+        d._status.appendChild(box);
+        var b=el("button","m-btn primary block","جرّب الإرسال تاني");
+        b.type="button"; b.onclick=function(){d._status.innerHTML="";submit(done)};
+        d._status.appendChild(b);
       }
-      function done_ok(local,why){
+      function whyText(e){
+        var m=String(e&&e.message||e);
+        var u=m.match(/upload (\d{3})/), s2=m.match(/save (\d{3})/);
+        if(u)return "السيرفر رفض رفع الملفات (كود "+u[1]+").";
+        if(s2)return "السيرفر رفض حفظ الطلب (كود "+s2[1]+").";
+        if(/network/.test(m))return "النت قطع في النص.";
+        if(/السيرفر مش متاح/.test(m))return "مش قادر أوصل للسيرفر دلوقتي.";
+        return m?("السبب: "+m):"";
+      }
+      function done_ok(){
         next.disabled=false;
         d._status.innerHTML="";
         bars.forEach(function(b){b.className="on"});
@@ -1232,8 +1251,6 @@ function openApply(){
         d._status.appendChild(el("p","job-final","\u0627\u0646\u062a\u0638\u0631 \u0631\u0623\u0649 \u0627\u0644\u0644\u062c\u0646\u0629 \u0627\u0644\u0639\u0644\u0645\u064a\u0629"));
         var ok=el("div","job-err"); ok.style.background="#0f3d2a66"; ok.style.borderColor="#25d36666"; ok.style.color="#b8f5cf";
         ok.textContent="تم إرسال طلبك. تقدر تستعلم عن النتيجة بنفس رقم الموبايل من «الاستعلام عن النتيجة».";
-        if(local){ok.textContent="تم حفظ الطلب على هذا الجهاز في وضع التجربة (السيرفر لسه مش مجهّز لاستقبال الطلبات). "+ (why?"":"");
-          var n=el("p","job-sub","لتشغيل الاستقبال الحقيقي لازم جدول applications وخزنة applications على Supabase — الخطوات في ملف jobs-setup.sql.");ok.appendChild(n)}
         d._status.appendChild(ok);
         next.style.display="none"; next.textContent=""; back.textContent="إغلاق"; back.onclick=function(){done()};
       }
@@ -1323,13 +1340,24 @@ function adminSection(){
   }
 
   function load(){
-    noteEl.textContent="جارٍ التحميل..."; list.innerHTML="";
+    noteEl.textContent="جارٍ التحميل..."; list.innerHTML=""; modeP=null;
     probe().then(function(mode){
-      if(mode!=="server")return L.all().then(function(rows){render(rows||[],true)});
-      return listRemote().then(function(rows){render(rows||[],false)});
-    }).catch(function(e){
-      return L.all().then(function(rows){render(rows||[],true,String(e&&e.message||e))});
-    });
+      if(mode!=="server")return readErr(new Error("السيرفر مش متاح"));
+      return listRemote().then(function(rows){render(rows||[],false)}).catch(function(e){readErr(e)});
+    }).catch(function(e){readErr(e)});
+  }
+  function readErr(e){
+    var msg=String(e&&e.message||e);
+    var code=(msg.match(/list (\d{3})/)||[])[1]||"";
+    var ti=tokInfo();
+    var hint;
+    if(!ti.has)hint="مفيش جلسة دخول للسيرفر في المتصفح ده. اعمل خروج ودخول تاني بحساب الأدمن.";
+    else if(ti.exp&&ti.exp*1000<Date.now())hint="جلسة الدخول انتهت. اعمل خروج ودخول تاني بنفس حساب الأدمن.";
+    else hint="السيرفر رفض قراءة الطلبات"+(code?(" (كود "+code+")"):"")+".";
+    noteEl.textContent="تعذر تحميل الطلبات: "+hint;
+    list.innerHTML="";
+    var b=el("button","m-btn ghost mini","إعادة المحاولة"); b.type="button"; b.onclick=load; list.appendChild(b);
+    list.appendChild(el("p","m-note","الطلبات اللي بيبعتها المتقدمون بتتحفظ على السيرفر عادي؛ المشكلة في قراءتها من هنا بس."));
   }
   function openLink(u){
     var t=normLink(u);
